@@ -1,37 +1,51 @@
 import requests
 from flask import Flask, request, jsonify, send_file, render_template
-from sugerencias import sugerencias_inteligentes
 import os
 import json
 import csv
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+try:
+    # Optional module (not present in this repo snapshot).
+    from sugerencias import sugerencias_inteligentes  # type: ignore
+except Exception:
+    sugerencias_inteligentes = None
+
+from Buscador_media.ecommerce_agent import EcommerceAgent
 
 
 app = Flask(__name__)
 
 
-PRODUCTOS = []
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-with open("data/amazon_products.csv", newline='', encoding='utf-8') as csvfile:
-    reader = csv.DictReader(csvfile)
-    for row in reader:
-        PRODUCTOS.append(row)
+UPLOAD_FOLDER = str(DATA_DIR)
 
+# Local offline agent (dataset-backed)
+AGENT = EcommerceAgent(data_dir=DATA_DIR)
 
-UPLOAD_FOLDER = os.path.join(os.getcwd(), 'data')
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+# Best-effort compatibility list for the existing /sugerencias route.
+PRODUCTOS = [{"title": p.name} for p in AGENT._products]
 
 
 def load_products():
-    products = []
-    with open("data/amazon_products.csv", newline='', encoding='utf-8') as csvfile:
-        reader = csv.DictReader(csvfile)
-        for row in reader:
-            products.append({
-                "title": row["title"],
-                "imgUrl": row["imgUrl"],
-                "price": row.get("price", "N/A")
-            })
-    return products
+    # Legacy helper: return the local dataset in the expected shape.
+    return [
+        {
+            "title": p.name,
+            "imgUrl": p.image,
+            "price": p.price_raw or "N/A",
+            "productURL": p.url,
+        }
+        for p in AGENT._products  # noqa: SLF001
+    ]
 
 @app.route("/")
 def index():
@@ -286,16 +300,41 @@ def sugerencias():
         p for p in PRODUCTOS if query in p['title'].lower()
     ]
 
-    if not sugerencias_filtradas and 'sugerencias_inteligentes' in globals():
+    if not sugerencias_filtradas and sugerencias_inteligentes is not None:
         sugerencias_filtradas = sugerencias_inteligentes(query)
 
     return jsonify([p['title'] for p in sugerencias_filtradas[:5]])
 
+@app.route("/agent", methods=["POST"])
+def agent():
+    payload = request.get_json(silent=True) or {}
+    message = payload.get("message") or payload.get("q") or ""
+    return jsonify(AGENT.answer(str(message)))
+
+@app.route("/local-search")
+def local_search():
+    query = request.args.get("q", "").strip()
+    results = AGENT.search_products(query, limit=10)
+    return jsonify(
+        [
+            {
+                "title": p.name,
+                "imgUrl": p.image or "",
+                "productURL": p.url or "",
+                "stars": "",
+                "reviews": "",
+                "price": p.price_raw or "",
+                "asin": "",
+            }
+            for p in results
+        ]
+    )
+
 @app.route("/promociones")
 def promociones():
-    with open("data/promociones.json", "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return jsonify(data)
+    # Prefer agent view (works even if file is empty/missing)
+    promos = AGENT.list_promotions(limit=20)
+    return jsonify([p.to_api_dict() for p in promos])
 
 
 @app.route('/upload', methods=['POST'])
@@ -344,5 +383,25 @@ def solr_search():
         return jsonify(results)
 
     except Exception as e:
-        print("Error consultando Solr:", e)
-        return jsonify([]), 500
+        # If Solr is not running, fall back to local dataset search.
+        print("Error consultando Solr (fallback to local):", e)
+        results = AGENT.search_products(query, limit=10)
+        return jsonify(
+            [
+                {
+                    "title": p.name,
+                    "imgUrl": p.image or "",
+                    "productURL": p.url or "",
+                    "stars": "",
+                    "reviews": "",
+                    "price": p.price_raw or "",
+                    "asin": "",
+                }
+                for p in results
+            ]
+        )
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=True)
